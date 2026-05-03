@@ -1771,7 +1771,9 @@ class Crew(FlowTrackable, BaseModel):
 
         if task.context is NOT_SPECIFIED:
             return aggregate_raw_outputs_from_task_outputs(
-                task_outputs, compression_config=compression_config
+                task_outputs,
+                compression_config=compression_config,
+                tasks=self.tasks,
             )
         else:
             return aggregate_raw_outputs_from_tasks(
