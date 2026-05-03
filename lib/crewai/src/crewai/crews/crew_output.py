@@ -5,13 +5,76 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from crewai.tasks.output_format import OutputFormat
-from crewai.tasks.task_output import TaskOutput
+from crewai.tasks.output_format import OutputFormat, TaskStatus
+from crewai.tasks.task_output import FailureInfo, TaskOutput
 from crewai.types.usage_metrics import UsageMetrics
 
 
+class TaskStatusSummary(BaseModel):
+    """Summary of a single task's execution status.
+
+    Attributes:
+        task_id: The ID of the task
+        task_name: The name of the task (if set)
+        status: The execution status of the task
+        agent: The agent that executed the task
+        failure_info: Failure information if task failed or was skipped
+    """
+
+    task_id: str = Field(description="The ID of the task")
+    task_name: str | None = Field(
+        description="The name of the task (if set)", default=None
+    )
+    status: TaskStatus = Field(description="The execution status of the task")
+    agent: str = Field(description="The agent that executed the task")
+    failure_info: FailureInfo | None = Field(
+        description="Failure information if task failed or was skipped", default=None
+    )
+
+
+class ExecutionReport(BaseModel):
+    """Detailed execution report for the crew.
+
+    Attributes:
+        total_tasks: Total number of tasks
+        successful_tasks: Number of successful tasks
+        failed_tasks: Number of failed tasks
+        skipped_tasks: Number of skipped tasks
+        successful_task_ids: List of successful task IDs
+        failed_task_ids: List of failed task IDs
+        skipped_task_ids: List of skipped task IDs
+        tasks_status: Detailed status for each task
+    """
+
+    total_tasks: int = Field(description="Total number of tasks")
+    successful_tasks: int = Field(description="Number of successful tasks")
+    failed_tasks: int = Field(description="Number of failed tasks")
+    skipped_tasks: int = Field(description="Number of skipped tasks")
+    successful_task_ids: list[str] = Field(
+        description="List of successful task IDs", default_factory=list
+    )
+    failed_task_ids: list[str] = Field(
+        description="List of failed task IDs", default_factory=list
+    )
+    skipped_task_ids: list[str] = Field(
+        description="List of skipped task IDs", default_factory=list
+    )
+    tasks_status: dict[str, TaskStatusSummary] = Field(
+        description="Detailed status for each task by task ID", default_factory=dict
+    )
+
+
 class CrewOutput(BaseModel):
-    """Class that represents the result of a crew."""
+    """Class that represents the result of a crew.
+
+    Attributes:
+        raw: Raw output of crew
+        pydantic: Pydantic output of Crew
+        json_dict: JSON dict output of Crew
+        tasks_output: Output of each task
+        token_usage: Processed token summary
+        execution_report: Detailed execution report (only available when fault_tolerant mode is enabled)
+    """
 
     raw: str = Field(description="Raw output of crew", default="")
     pydantic: BaseModel | None = Field(
@@ -25,6 +88,10 @@ class CrewOutput(BaseModel):
     )
     token_usage: UsageMetrics = Field(
         description="Processed token summary", default_factory=UsageMetrics
+    )
+    execution_report: ExecutionReport | None = Field(
+        description="Detailed execution report (only available when fault_tolerant mode is enabled)",
+        default=None,
     )
 
     @property

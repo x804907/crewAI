@@ -62,7 +62,13 @@ from crewai.agents.agent_builder.base_agent import (
     _validate_llm_ref,
 )
 from crewai.agents.cache.cache_handler import CacheHandler
-from crewai.crews.crew_output import CrewOutput
+from crewai.crews.crew_output import (
+    CrewOutput,
+    ExecutionReport,
+    TaskStatusSummary,
+)
+from crewai.tasks.output_format import FailureStage, TaskStatus
+from crewai.tasks.task_output import FailureInfo, TaskOutput
 from crewai.crews.utils import (
     StreamingContext,
     check_conditional_skip,
@@ -110,7 +116,6 @@ from crewai.state.checkpoint_config import (
 )
 from crewai.task import Task
 from crewai.tasks.conditional_task import ConditionalTask
-from crewai.tasks.task_output import TaskOutput
 from crewai.tools.agent_tools.agent_tools import AgentTools
 from crewai.tools.agent_tools.read_file_tool import ReadFileTool
 from crewai.tools.base_tool import BaseTool
@@ -360,6 +365,17 @@ class Crew(FlowTrackable, BaseModel):
     tracing: bool | None = Field(
         default=None,
         description="Whether to enable tracing for the crew. True=always enable, False=always disable, None=check environment/user settings.",
+    )
+    fault_tolerant: bool = Field(
+        default=False,
+        description=(
+            "Whether to enable fault-tolerant execution mode. "
+            "When True, task failures will not interrupt the entire execution. "
+            "Failed tasks will be recorded with their failure info, and "
+            "subsequent tasks that depend on failed tasks will be skipped. "
+            "When False (default), the original behavior is preserved where "
+            "any task failure raises an exception and interrupts execution."
+        ),
     )
 
     execution_context: ExecutionContext | None = Field(default=None)
@@ -1251,6 +1267,7 @@ class Crew(FlowTrackable, BaseModel):
             start_index = custom_start
 
         task_outputs: list[TaskOutput] = []
+        task_outputs_by_id: dict[str, TaskOutput] = {}
         pending_tasks: list[tuple[Task, asyncio.Task[TaskOutput], int]] = []
         last_sync_output: TaskOutput | None = None
 
@@ -1267,6 +1284,19 @@ class Crew(FlowTrackable, BaseModel):
                 )
                 if skipped_task_output:
                     task_outputs.append(skipped_task_output)
+                    task_outputs_by_id[str(task.id)] = skipped_task_output
+                    continue
+
+            if self.fault_tolerant:
+                skipped_deps = self._check_failed_dependencies(
+                    task, task_outputs_by_id
+                )
+                if skipped_deps:
+                    skipped_output = self._create_skipped_task_output(
+                        task, exec_data.agent, skipped_deps
+                    )
+                    task_outputs.append(skipped_output)
+                    task_outputs_by_id[str(task.id)] = skipped_output
                     continue
 
             if task.async_execution:
@@ -1284,24 +1314,37 @@ class Crew(FlowTrackable, BaseModel):
             else:
                 if pending_tasks:
                     task_outputs = await self._aprocess_async_tasks(
-                        pending_tasks, was_replayed
+                        pending_tasks, was_replayed, self.fault_tolerant, task_outputs_by_id
                     )
                     pending_tasks.clear()
 
                 context = self._get_context(task, task_outputs)
-                task_output = await task.aexecute_sync(
-                    agent=exec_data.agent,
-                    context=context,
-                    tools=exec_data.tools,
-                )
-                task_outputs.append(task_output)
-                self._process_task_result(task, task_output)
-                self._store_execution_log(task, task_output, task_index, was_replayed)
+                try:
+                    task_output = await task.aexecute_sync(
+                        agent=exec_data.agent,
+                        context=context,
+                        tools=exec_data.tools,
+                    )
+                    task_outputs.append(task_output)
+                    task_outputs_by_id[str(task.id)] = task_output
+                    self._process_task_result(task, task_output)
+                    self._store_execution_log(task, task_output, task_index, was_replayed)
+                except Exception as e:
+                    if self.fault_tolerant:
+                        failed_output = self._create_failed_task_output(
+                            task, exec_data.agent, e
+                        )
+                        task_outputs.append(failed_output)
+                        task_outputs_by_id[str(task.id)] = failed_output
+                    else:
+                        raise
 
         if pending_tasks:
-            task_outputs = await self._aprocess_async_tasks(pending_tasks, was_replayed)
+            task_outputs = await self._aprocess_async_tasks(
+                pending_tasks, was_replayed, self.fault_tolerant, task_outputs_by_id
+            )
 
-        return self._create_crew_output(task_outputs)
+        return self._create_crew_output(task_outputs, self.fault_tolerant)
 
     async def _ahandle_conditional_task(
         self,
@@ -1324,16 +1367,31 @@ class Crew(FlowTrackable, BaseModel):
         self,
         pending_tasks: list[tuple[Task, asyncio.Task[TaskOutput], int]],
         was_replayed: bool = False,
+        fault_tolerant: bool = False,
+        task_outputs_by_id: dict[str, TaskOutput] | None = None,
     ) -> list[TaskOutput]:
         """Process pending async tasks and return their outputs."""
         task_outputs: list[TaskOutput] = []
         for future_task, async_task, task_index in pending_tasks:
-            task_output = await async_task
-            task_outputs.append(task_output)
-            self._process_task_result(future_task, task_output)
-            self._store_execution_log(
-                future_task, task_output, task_index, was_replayed
-            )
+            try:
+                task_output = await async_task
+                task_outputs.append(task_output)
+                if task_outputs_by_id is not None:
+                    task_outputs_by_id[str(future_task.id)] = task_output
+                self._process_task_result(future_task, task_output)
+                self._store_execution_log(
+                    future_task, task_output, task_index, was_replayed
+                )
+            except Exception as e:
+                if fault_tolerant:
+                    failed_output = self._create_failed_task_output(
+                        future_task, future_task.agent, e
+                    )
+                    task_outputs.append(failed_output)
+                    if task_outputs_by_id is not None:
+                        task_outputs_by_id[str(future_task.id)] = failed_output
+                else:
+                    raise
         return task_outputs
 
     def _handle_crew_planning(self) -> None:
@@ -1459,6 +1517,7 @@ class Crew(FlowTrackable, BaseModel):
             start_index = custom_start
 
         task_outputs: list[TaskOutput] = []
+        task_outputs_by_id: dict[str, TaskOutput] = {}
         futures: list[tuple[Task, Future[TaskOutput], int]] = []
         last_sync_output: TaskOutput | None = None
 
@@ -1475,6 +1534,19 @@ class Crew(FlowTrackable, BaseModel):
                 )
                 if skipped_task_output:
                     task_outputs.append(skipped_task_output)
+                    task_outputs_by_id[str(task.id)] = skipped_task_output
+                    continue
+
+            if self.fault_tolerant:
+                skipped_deps = self._check_failed_dependencies(
+                    task, task_outputs_by_id
+                )
+                if skipped_deps:
+                    skipped_output = self._create_skipped_task_output(
+                        task, exec_data.agent, skipped_deps
+                    )
+                    task_outputs.append(skipped_output)
+                    task_outputs_by_id[str(task.id)] = skipped_output
                     continue
 
             if task.async_execution:
@@ -1489,23 +1561,40 @@ class Crew(FlowTrackable, BaseModel):
                 futures.append((task, future, task_index))
             else:
                 if futures:
-                    task_outputs = self._process_async_tasks(futures, was_replayed)
+                    task_outputs = self._process_async_tasks(
+                        futures, was_replayed, self.fault_tolerant, task_outputs_by_id
+                    )
                     futures.clear()
 
                 context = self._get_context(task, task_outputs)
-                task_output = task.execute_sync(
-                    agent=exec_data.agent,
-                    context=context,
-                    tools=exec_data.tools,
-                )
-                task_outputs.append(task_output)
-                self._process_task_result(task, task_output)
-                self._store_execution_log(task, task_output, task_index, was_replayed)
+                try:
+                    task_output = task.execute_sync(
+                        agent=exec_data.agent,
+                        context=context,
+                        tools=exec_data.tools,
+                    )
+                    task_outputs.append(task_output)
+                    task_outputs_by_id[str(task.id)] = task_output
+                    self._process_task_result(task, task_output)
+                    self._store_execution_log(
+                        task, task_output, task_index, was_replayed
+                    )
+                except Exception as e:
+                    if self.fault_tolerant:
+                        failed_output = self._create_failed_task_output(
+                            task, exec_data.agent, e
+                        )
+                        task_outputs.append(failed_output)
+                        task_outputs_by_id[str(task.id)] = failed_output
+                    else:
+                        raise
 
         if futures:
-            task_outputs = self._process_async_tasks(futures, was_replayed)
+            task_outputs = self._process_async_tasks(
+                futures, was_replayed, self.fault_tolerant, task_outputs_by_id
+            )
 
-        return self._create_crew_output(task_outputs)
+        return self._create_crew_output(task_outputs, self.fault_tolerant)
 
     def _handle_conditional_task(
         self,
@@ -1774,15 +1863,30 @@ class Crew(FlowTrackable, BaseModel):
                 output=output.raw,
             )
 
-    def _create_crew_output(self, task_outputs: list[TaskOutput]) -> CrewOutput:
+    def _create_crew_output(
+        self,
+        task_outputs: list[TaskOutput],
+        fault_tolerant: bool = False,
+    ) -> CrewOutput:
         if not task_outputs:
             raise ValueError("No task outputs available to create crew output.")
 
-        # Filter out empty outputs and get the last valid one as the main output
-        valid_outputs = [t for t in task_outputs if t.raw]
+        if fault_tolerant:
+            valid_outputs = [
+                t for t in task_outputs if t.raw and t.status == TaskStatus.SUCCESS
+            ]
+        else:
+            valid_outputs = [t for t in task_outputs if t.raw]
+
         if not valid_outputs:
-            raise ValueError("No valid task outputs available to create crew output.")
-        final_task_output = valid_outputs[-1]
+            if fault_tolerant:
+                final_task_output = task_outputs[-1]
+            else:
+                raise ValueError(
+                    "No valid task outputs available to create crew output."
+                )
+        else:
+            final_task_output = valid_outputs[-1]
 
         final_string_output = final_task_output.raw
         self._finish_execution(final_string_output)
@@ -1798,8 +1902,9 @@ class Crew(FlowTrackable, BaseModel):
             ),
         )
 
-        # Finalization is handled by trace listener (always initialized)
-        # The batch manager checks contextvar to determine if tracing is enabled
+        execution_report = None
+        if fault_tolerant:
+            execution_report = self._create_execution_report(task_outputs)
 
         return CrewOutput(
             raw=final_task_output.raw,
@@ -1807,22 +1912,221 @@ class Crew(FlowTrackable, BaseModel):
             json_dict=final_task_output.json_dict,
             tasks_output=task_outputs,
             token_usage=self.token_usage,
+            execution_report=execution_report,
         )
 
     def _process_async_tasks(
         self,
         futures: list[tuple[Task, Future[TaskOutput], int]],
         was_replayed: bool = False,
+        fault_tolerant: bool = False,
+        task_outputs_by_id: dict[str, TaskOutput] | None = None,
     ) -> list[TaskOutput]:
         task_outputs: list[TaskOutput] = []
         for future_task, future, task_index in futures:
-            task_output = future.result()
-            task_outputs.append(task_output)
-            self._process_task_result(future_task, task_output)
-            self._store_execution_log(
-                future_task, task_output, task_index, was_replayed
-            )
+            try:
+                task_output = future.result()
+                task_outputs.append(task_output)
+                if task_outputs_by_id is not None:
+                    task_outputs_by_id[str(future_task.id)] = task_output
+                self._process_task_result(future_task, task_output)
+                self._store_execution_log(
+                    future_task, task_output, task_index, was_replayed
+                )
+            except Exception as e:
+                if fault_tolerant:
+                    failed_output = self._create_failed_task_output(
+                        future_task, future_task.agent, e
+                    )
+                    task_outputs.append(failed_output)
+                    if task_outputs_by_id is not None:
+                        task_outputs_by_id[str(future_task.id)] = failed_output
+                else:
+                    raise
         return task_outputs
+
+    def _check_failed_dependencies(
+        self, task: Task, task_outputs_by_id: dict[str, TaskOutput]
+    ) -> list[str] | None:
+        """Check if the task has any dependencies that failed or were skipped.
+
+        Args:
+            task: The task to check dependencies for.
+            task_outputs_by_id: Dictionary mapping task IDs to their outputs.
+
+        Returns:
+            List of failed/skipped task IDs that this task depends on,
+            or None if all dependencies are successful.
+        """
+        if not task.context or task.context is NOT_SPECIFIED:
+            return None
+
+        context_tasks = task.context if isinstance(task.context, list) else []
+        failed_deps: list[str] = []
+
+        for context_task in context_tasks:
+            task_id = str(context_task.id)
+            if task_id in task_outputs_by_id:
+                dep_output = task_outputs_by_id[task_id]
+                if dep_output.status in (TaskStatus.FAILED, TaskStatus.SKIPPED):
+                    failed_deps.append(task_id)
+
+        return failed_deps if failed_deps else None
+
+    def _create_failed_task_output(
+        self, task: Task, agent: BaseAgent | None, exception: Exception
+    ) -> TaskOutput:
+        """Create a TaskOutput for a failed task.
+
+        Args:
+            task: The task that failed.
+            agent: The agent that was executing the task.
+            exception: The exception that caused the failure.
+
+        Returns:
+            TaskOutput with FAILED status and failure information.
+        """
+        agent_role = agent.role if agent else "Unknown"
+        failure_stage = self._determine_failure_stage(exception)
+
+        failure_info = FailureInfo(
+            error=str(exception),
+            error_type=type(exception).__name__,
+            failure_stage=failure_stage,
+            partial_output=None,
+        )
+
+        return TaskOutput(
+            name=task.name or task.description,
+            description=task.description,
+            expected_output=task.expected_output,
+            raw=f"Task failed: {exception}",
+            agent=agent_role,
+            status=TaskStatus.FAILED,
+            failure_info=failure_info,
+        )
+
+    def _create_skipped_task_output(
+        self,
+        task: Task,
+        agent: BaseAgent | None,
+        skipped_dependencies: list[str],
+    ) -> TaskOutput:
+        """Create a TaskOutput for a skipped task.
+
+        Args:
+            task: The task that was skipped.
+            agent: The agent that would have executed the task.
+            skipped_dependencies: List of task IDs that caused this task to be skipped.
+
+        Returns:
+            TaskOutput with SKIPPED status and failure information.
+        """
+        agent_role = agent.role if agent else "Unknown"
+
+        failure_info = FailureInfo(
+            error=f"Task skipped due to failed dependencies: {skipped_dependencies}",
+            error_type="DependencyFailed",
+            failure_stage=FailureStage.UNKNOWN,
+            partial_output=None,
+            skipped_dependencies=skipped_dependencies,
+        )
+
+        return TaskOutput(
+            name=task.name or task.description,
+            description=task.description,
+            expected_output=task.expected_output,
+            raw=f"Task skipped due to failed dependencies: {skipped_dependencies}",
+            agent=agent_role,
+            status=TaskStatus.SKIPPED,
+            failure_info=failure_info,
+        )
+
+    def _determine_failure_stage(self, exception: Exception) -> FailureStage:
+        """Determine the failure stage based on the exception type.
+
+        Args:
+            exception: The exception that caused the failure.
+
+        Returns:
+            FailureStage indicating where the failure occurred.
+        """
+        exception_str = str(exception).lower()
+        exception_type = type(exception).__name__.lower()
+
+        if "tool" in exception_str or "tool" in exception_type:
+            return FailureStage.TOOL_EXECUTION
+        elif "parse" in exception_str or "json" in exception_str:
+            return FailureStage.OUTPUT_PARSING
+        elif "guardrail" in exception_str or "guard" in exception_str:
+            return FailureStage.GUARDRAIL
+        elif (
+            "llm" in exception_str
+            or "api" in exception_str
+            or "timeout" in exception_str
+            or "rate limit" in exception_str
+        ):
+            return FailureStage.AGENT_EXECUTION
+        else:
+            return FailureStage.UNKNOWN
+
+    def _create_execution_report(
+        self, task_outputs: list[TaskOutput]
+    ) -> ExecutionReport:
+        """Create an execution report summarizing all task statuses.
+
+        Args:
+            task_outputs: List of all task outputs (including failed/skipped).
+
+        Returns:
+            ExecutionReport with detailed status information.
+        """
+        successful_ids: list[str] = []
+        failed_ids: list[str] = []
+        skipped_ids: list[str] = []
+        tasks_status: dict[str, TaskStatusSummary] = {}
+
+        for output in task_outputs:
+            task_id = ""
+            task_name = None
+
+            for task in self.tasks:
+                if (task.name and task.name == output.name) or (
+                    task.description == output.description
+                ):
+                    task_id = str(task.id)
+                    task_name = task.name
+                    break
+
+            if not task_id:
+                task_id = output.name or str(id(output))
+
+            status_summary = TaskStatusSummary(
+                task_id=task_id,
+                task_name=task_name,
+                status=output.status,
+                agent=output.agent,
+                failure_info=output.failure_info,
+            )
+            tasks_status[task_id] = status_summary
+
+            if output.status == TaskStatus.SUCCESS:
+                successful_ids.append(task_id)
+            elif output.status == TaskStatus.FAILED:
+                failed_ids.append(task_id)
+            elif output.status == TaskStatus.SKIPPED:
+                skipped_ids.append(task_id)
+
+        return ExecutionReport(
+            total_tasks=len(task_outputs),
+            successful_tasks=len(successful_ids),
+            failed_tasks=len(failed_ids),
+            skipped_tasks=len(skipped_ids),
+            successful_task_ids=successful_ids,
+            failed_task_ids=failed_ids,
+            skipped_task_ids=skipped_ids,
+            tasks_status=tasks_status,
+        )
 
     @staticmethod
     def _find_task_index(task_id: str, stored_outputs: list[Any]) -> int | None:
