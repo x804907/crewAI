@@ -154,11 +154,19 @@ class ToolUsage:
         self, tool_name: str, arguments: dict[str, Any] | str | None
     ) -> str:
         if isinstance(arguments, dict):
-            args_str = json.dumps(arguments, sort_keys=True)
-        elif arguments is not None:
-            args_str = str(arguments)
+            args = arguments
+        elif isinstance(arguments, str):
+            try:
+                args = json.loads(arguments)
+            except (json.JSONDecodeError, TypeError):
+                args = {}
         else:
-            args_str = ""
+            args = {}
+
+        if not isinstance(args, dict):
+            args = {}
+
+        args_str = json.dumps(args, sort_keys=True)
         return f"{sanitize_tool_name(tool_name)}:{args_str}"
 
     def _check_deduplication_cache(
@@ -195,9 +203,6 @@ class ToolUsage:
                 "retry_count": retry_count,
                 "max_retries": max_retries,
                 "call_hash": call_hash,
-                "original_record_id": (
-                    str(original_record.call_id) if original_record else None
-                ),
             }
         )
         crewai_event_bus.emit(self, ToolUsageSkippedEvent(**event_data))
@@ -448,6 +453,8 @@ class ToolUsage:
                         arguments=calling.arguments,
                         call_hash=call_hash,
                     )
+                    call_record.retry_count = 1
+                    call_record.status = ToolCallStatus.RUNNING
 
         if self.agent:
             event_data = {
@@ -833,6 +840,8 @@ class ToolUsage:
                         arguments=calling.arguments,
                         call_hash=call_hash,
                     )
+                    call_record.retry_count = 1
+                    call_record.status = ToolCallStatus.RUNNING
 
         if self.agent:
             event_data = {

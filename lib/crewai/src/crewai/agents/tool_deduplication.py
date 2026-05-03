@@ -49,9 +49,10 @@ class ToolCallRecord:
         self.call_hash = self._generate_hash()
 
     def _generate_hash(self) -> str:
+        from crewai.utilities.string_utils import sanitize_tool_name
+        sanitized_name = sanitize_tool_name(self.tool_name)
         sorted_args = json.dumps(self.tool_args, sort_keys=True)
-        content = f"{self.tool_name}:{sorted_args}"
-        return hashlib.sha256(content.encode()).hexdigest()[:16]
+        return f"{sanitized_name}:{sorted_args}"
 
     def can_retry(self) -> bool:
         return self.retry_count < self.max_retries

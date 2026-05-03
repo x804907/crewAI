@@ -932,11 +932,6 @@ class CrewAgentExecutor(BaseAgentExecutor):
                         retry_count=retry_count,
                         max_retries=max_retries,
                         call_hash=call_hash,
-                        original_record_id=(
-                            str(deduplication_record.call_id)
-                            if deduplication_record
-                            else None
-                        ),
                         task_id=str(self.task.id) if self.task else None,
                         task_name=(
                             self.task.name or self.task.description if self.task else None
@@ -1056,6 +1051,8 @@ class CrewAgentExecutor(BaseAgentExecutor):
                     arguments=args_dict,
                     call_hash=call_hash,
                 )
+                call_record.retry_count = 1
+                call_record.status = ToolCallStatus.RUNNING
 
         agent_key = getattr(self.agent, "key", "unknown") if self.agent else "unknown"
         started_at = datetime.now()
