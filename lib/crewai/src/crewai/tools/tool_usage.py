@@ -13,6 +13,7 @@ import json5
 from json_repair import repair_json  # type: ignore[import-untyped]
 
 from crewai.agents.tool_deduplication import (
+    generate_call_hash,
     ToolCallCache,
     ToolCallRecord,
     ToolCallStatus,
@@ -153,21 +154,7 @@ class ToolUsage:
     def _get_call_hash(
         self, tool_name: str, arguments: dict[str, Any] | str | None
     ) -> str:
-        if isinstance(arguments, dict):
-            args = arguments
-        elif isinstance(arguments, str):
-            try:
-                args = json.loads(arguments)
-            except (json.JSONDecodeError, TypeError):
-                args = {}
-        else:
-            args = {}
-
-        if not isinstance(args, dict):
-            args = {}
-
-        args_str = json.dumps(args, sort_keys=True)
-        return f"{sanitize_tool_name(tool_name)}:{args_str}"
+        return generate_call_hash(tool_name, arguments)
 
     def _check_deduplication_cache(
         self,

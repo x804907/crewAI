@@ -11,6 +11,31 @@ from pydantic import BaseModel, Field
 from crewai.utilities.rw_lock import RWLock
 
 
+def generate_call_hash(
+    tool_name: str,
+    tool_args: dict[str, Any] | str | None,
+) -> str:
+    from crewai.utilities.string_utils import sanitize_tool_name
+    
+    sanitized_name = sanitize_tool_name(tool_name)
+    
+    if isinstance(tool_args, dict):
+        args = tool_args
+    elif isinstance(tool_args, str):
+        try:
+            args = json.loads(tool_args)
+        except (json.JSONDecodeError, TypeError):
+            args = {}
+    else:
+        args = {}
+    
+    if not isinstance(args, dict):
+        args = {}
+    
+    args_str = json.dumps(args, sort_keys=True)
+    return f"{sanitized_name}:{args_str}"
+
+
 class ToolCallStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
@@ -46,13 +71,7 @@ class ToolCallRecord:
     call_hash: str = field(init=False)
 
     def __post_init__(self):
-        self.call_hash = self._generate_hash()
-
-    def _generate_hash(self) -> str:
-        from crewai.utilities.string_utils import sanitize_tool_name
-        sanitized_name = sanitize_tool_name(self.tool_name)
-        sorted_args = json.dumps(self.tool_args, sort_keys=True)
-        return f"{sanitized_name}:{sorted_args}"
+        self.call_hash = generate_call_hash(self.tool_name, self.tool_args)
 
     def can_retry(self) -> bool:
         return self.retry_count < self.max_retries
