@@ -446,3 +446,296 @@ class TestFaultTolerance:
         assert result is not None
         assert len(result) == 1
         assert str(task1.id) in result
+
+    def test_task_output_contains_task_id(self, mock_agent):
+        """Test that TaskOutput contains stable task_id field."""
+        crew = Crew(
+            agents=[mock_agent],
+            tasks=[],
+            fault_tolerant=True,
+        )
+
+        test_exception = Exception("Test error")
+        test_task = Task(
+            name="test_task",
+            description="A test task",
+            expected_output="result",
+            agent=mock_agent,
+        )
+
+        failed_output = crew._create_failed_task_output(
+            test_task, mock_agent, test_exception
+        )
+
+        assert failed_output.task_id == str(test_task.id)
+
+    def test_duplicate_task_names_handled_correctly(self, mock_agent):
+        """Test that duplicate task names/descriptions don't cause issues in execution report."""
+        task1 = Task(
+            name="duplicate_name",
+            description="Duplicate description",
+            expected_output="success",
+            agent=mock_agent,
+        )
+        task2 = Task(
+            name="duplicate_name",
+            description="Duplicate description",
+            expected_output="fail",
+            agent=mock_agent,
+        )
+        task3 = Task(
+            name="unique_name",
+            description="Unique description",
+            expected_output="success",
+            agent=mock_agent,
+        )
+
+        crew = Crew(
+            agents=[mock_agent],
+            tasks=[task1, task2, task3],
+            process=Process.sequential,
+            fault_tolerant=True,
+        )
+
+        task_execution_count = {}
+
+        def execute_task_side_effect(task, agent, context, tools):
+            task_id = str(task.id)
+            task_execution_count[task_id] = task_execution_count.get(task_id, 0) + 1
+
+            if task.id == task2.id:
+                raise Exception("Second duplicate task failure")
+            return TaskOutput(
+                task_id=str(task.id),
+                name=task.name,
+                description=task.description,
+                expected_output=task.expected_output,
+                raw=f"Success: {task.description}",
+                agent=agent.role if agent else "Unknown",
+                status=TaskStatus.SUCCESS,
+            )
+
+        with patch.object(
+            Task, "_execute_core", side_effect=execute_task_side_effect
+        ):
+            result = crew.kickoff()
+
+        assert result.execution_report is not None
+        assert result.execution_report.total_tasks == 3
+        assert result.execution_report.successful_tasks == 2
+        assert result.execution_report.failed_tasks == 1
+
+        task_ids_in_report = set(result.execution_report.tasks_status.keys())
+        expected_task_ids = {str(task1.id), str(task2.id), str(task3.id)}
+        assert task_ids_in_report == expected_task_ids
+
+        task2_output = result.tasks_output[1]
+        assert task2_output.status == TaskStatus.FAILED
+        assert task2_output.task_id == str(task2.id)
+
+    def test_tool_exception_records_correct_failure_stage(self, mock_agent):
+        """Test that tool exceptions are recorded with TOOL_EXECUTION failure stage."""
+        crew = Crew(
+            agents=[mock_agent],
+            tasks=[],
+            fault_tolerant=True,
+        )
+
+        tool_exceptions = [
+            Exception("Tool search_tool failed to execute"),
+            Exception("Error in tool execution: network timeout"),
+            ValueError("Tool parameter validation failed"),
+        ]
+
+        for exc in tool_exceptions:
+            stage = crew._determine_failure_stage(exc)
+            assert stage == FailureStage.TOOL_EXECUTION, f"Expected TOOL_EXECUTION for: {exc}"
+
+    def test_async_task_failure_before_conditional_task(self, mock_agent):
+        """Test that async task failures are properly handled before conditional tasks."""
+        from crewai.tasks.conditional_task import ConditionalTask
+
+        task1 = Task(
+            name="async_task",
+            description="Async task that will fail",
+            expected_output="fail",
+            agent=mock_agent,
+            async_execution=True,
+        )
+
+        task2 = ConditionalTask(
+            name="conditional_task",
+            description="Conditional task after async",
+            expected_output="success",
+            agent=mock_agent,
+            condition=lambda x: True,
+        )
+
+        task3 = Task(
+            name="final_task",
+            description="Final task",
+            expected_output="success",
+            agent=mock_agent,
+        )
+
+        crew = Crew(
+            agents=[mock_agent],
+            tasks=[task1, task2, task3],
+            process=Process.sequential,
+            fault_tolerant=True,
+        )
+
+        def execute_task_side_effect(task, agent, context, tools):
+            if task.id == task1.id:
+                raise Exception("Tool execution failed: search_tool error")
+            return TaskOutput(
+                task_id=str(task.id),
+                name=task.name,
+                description=task.description,
+                expected_output=task.expected_output,
+                raw=f"Success: {task.description}",
+                agent=agent.role if agent else "Unknown",
+                status=TaskStatus.SUCCESS,
+            )
+
+        with patch.object(
+            Task, "_execute_core", side_effect=execute_task_side_effect
+        ):
+            result = crew.kickoff()
+
+        assert result.execution_report is not None
+        assert len(result.tasks_output) == 3
+
+        task1_output = result.tasks_output[0]
+        assert task1_output.status == TaskStatus.FAILED
+        assert task1_output.task_id == str(task1.id)
+        assert task1_output.failure_info is not None
+        assert task1_output.failure_info.failure_stage == FailureStage.TOOL_EXECUTION
+
+    def test_conditional_task_skipped_output_has_task_id(self, mock_agent):
+        """Test that conditional task skipped output has stable task_id."""
+        from crewai.tasks.conditional_task import ConditionalTask
+
+        task1 = Task(
+            name="task1",
+            description="First task",
+            expected_output="success",
+            agent=mock_agent,
+        )
+
+        cond_task = ConditionalTask(
+            name="conditional_task",
+            description="Conditional task that will be skipped",
+            expected_output="success",
+            agent=mock_agent,
+            condition=lambda x: False,
+        )
+
+        task3 = Task(
+            name="task3",
+            description="Final task",
+            expected_output="success",
+            agent=mock_agent,
+        )
+
+        crew = Crew(
+            agents=[mock_agent],
+            tasks=[task1, cond_task, task3],
+            process=Process.sequential,
+            fault_tolerant=True,
+        )
+
+        def execute_task_side_effect(task, agent, context, tools):
+            return TaskOutput(
+                task_id=str(task.id),
+                name=task.name,
+                description=task.description,
+                expected_output=task.expected_output,
+                raw=f"Success: {task.description}",
+                agent=agent.role if agent else "Unknown",
+                status=TaskStatus.SUCCESS,
+            )
+
+        with patch.object(
+            Task, "_execute_core", side_effect=execute_task_side_effect
+        ):
+            result = crew.kickoff()
+
+        assert result.execution_report is not None
+        assert len(result.tasks_output) == 3
+
+        cond_output = result.tasks_output[1]
+        assert cond_output.task_id == str(cond_task.id)
+
+    def test_execution_report_uses_stable_task_ids(self, mock_agent):
+        """Test that execution report uses stable task IDs instead of name/description."""
+        task1 = Task(
+            name="same_name",
+            description="Same description",
+            expected_output="success",
+            agent=mock_agent,
+        )
+        task2 = Task(
+            name="same_name",
+            description="Same description",
+            expected_output="success",
+            agent=mock_agent,
+        )
+
+        crew = Crew(
+            agents=[mock_agent],
+            tasks=[task1, task2],
+            process=Process.sequential,
+            fault_tolerant=True,
+        )
+
+        def execute_task_side_effect(task, agent, context, tools):
+            return TaskOutput(
+                task_id=str(task.id),
+                name=task.name,
+                description=task.description,
+                expected_output=task.expected_output,
+                raw=f"Success: {task.description}",
+                agent=agent.role if agent else "Unknown",
+                status=TaskStatus.SUCCESS,
+            )
+
+        with patch.object(
+            Task, "_execute_core", side_effect=execute_task_side_effect
+        ):
+            result = crew.kickoff()
+
+        assert result.execution_report is not None
+        assert result.execution_report.total_tasks == 2
+        assert result.execution_report.successful_tasks == 2
+
+        task_ids = set(result.execution_report.tasks_status.keys())
+        assert str(task1.id) in task_ids
+        assert str(task2.id) in task_ids
+        assert len(task_ids) == 2
+
+    def test_failed_task_output_includes_partial_output_placeholder(self, mock_agent):
+        """Test that failed task output includes failure_info with all required fields."""
+        crew = Crew(
+            agents=[mock_agent],
+            tasks=[],
+            fault_tolerant=True,
+        )
+
+        test_task = Task(
+            name="failing_task",
+            description="A task that fails",
+            expected_output="result",
+            agent=mock_agent,
+        )
+
+        tool_exception = Exception("Tool 'search_tool' failed: Connection timeout")
+        failed_output = crew._create_failed_task_output(
+            test_task, mock_agent, tool_exception
+        )
+
+        assert failed_output.task_id == str(test_task.id)
+        assert failed_output.failure_info is not None
+        assert failed_output.failure_info.error == str(tool_exception)
+        assert failed_output.failure_info.error_type == "Exception"
+        assert failed_output.failure_info.failure_stage == FailureStage.TOOL_EXECUTION

@@ -41,6 +41,7 @@ class TaskOutput(BaseModel):
     """Class that represents the result of a task.
 
     Attributes:
+        task_id: Stable unique identifier of the task
         description: Description of the task
         name: Optional name of the task
         expected_output: Expected output of the task
@@ -54,6 +55,9 @@ class TaskOutput(BaseModel):
         failure_info: Information about failure if task failed or was skipped
     """
 
+    task_id: str | None = Field(
+        description="Stable unique identifier of the task", default=None
+    )
     description: str = Field(description="Description of the task")
     name: str | None = Field(description="Name of the task", default=None)
     expected_output: str | None = Field(

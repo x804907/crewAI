@@ -1280,7 +1280,8 @@ class Crew(FlowTrackable, BaseModel):
 
             if isinstance(task, ConditionalTask):
                 skipped_task_output = await self._ahandle_conditional_task(
-                    task, task_outputs, pending_tasks, task_index, was_replayed
+                    task, task_outputs, pending_tasks, task_index, was_replayed,
+                    self.fault_tolerant, task_outputs_by_id
                 )
                 if skipped_task_output:
                     task_outputs.append(skipped_task_output)
@@ -1325,6 +1326,7 @@ class Crew(FlowTrackable, BaseModel):
                         context=context,
                         tools=exec_data.tools,
                     )
+                    task_output.task_id = str(task.id)
                     task_outputs.append(task_output)
                     task_outputs_by_id[str(task.id)] = task_output
                     self._process_task_result(task, task_output)
@@ -1353,10 +1355,14 @@ class Crew(FlowTrackable, BaseModel):
         pending_tasks: list[tuple[Task, asyncio.Task[TaskOutput], int]],
         task_index: int,
         was_replayed: bool,
+        fault_tolerant: bool = False,
+        task_outputs_by_id: dict[str, TaskOutput] | None = None,
     ) -> TaskOutput | None:
         """Handle conditional task evaluation using native async."""
         if pending_tasks:
-            task_outputs = await self._aprocess_async_tasks(pending_tasks, was_replayed)
+            task_outputs = await self._aprocess_async_tasks(
+                pending_tasks, was_replayed, fault_tolerant, task_outputs_by_id
+            )
             pending_tasks.clear()
 
         return check_conditional_skip(
@@ -1375,6 +1381,7 @@ class Crew(FlowTrackable, BaseModel):
         for future_task, async_task, task_index in pending_tasks:
             try:
                 task_output = await async_task
+                task_output.task_id = str(future_task.id)
                 task_outputs.append(task_output)
                 if task_outputs_by_id is not None:
                     task_outputs_by_id[str(future_task.id)] = task_output
@@ -1530,7 +1537,8 @@ class Crew(FlowTrackable, BaseModel):
 
             if isinstance(task, ConditionalTask):
                 skipped_task_output = self._handle_conditional_task(
-                    task, task_outputs, futures, task_index, was_replayed
+                    task, task_outputs, futures, task_index, was_replayed,
+                    self.fault_tolerant, task_outputs_by_id
                 )
                 if skipped_task_output:
                     task_outputs.append(skipped_task_output)
@@ -1573,6 +1581,7 @@ class Crew(FlowTrackable, BaseModel):
                         context=context,
                         tools=exec_data.tools,
                     )
+                    task_output.task_id = str(task.id)
                     task_outputs.append(task_output)
                     task_outputs_by_id[str(task.id)] = task_output
                     self._process_task_result(task, task_output)
@@ -1603,9 +1612,13 @@ class Crew(FlowTrackable, BaseModel):
         futures: list[tuple[Task, Future[TaskOutput], int]],
         task_index: int,
         was_replayed: bool,
+        fault_tolerant: bool = False,
+        task_outputs_by_id: dict[str, TaskOutput] | None = None,
     ) -> TaskOutput | None:
         if futures:
-            task_outputs = self._process_async_tasks(futures, was_replayed)
+            task_outputs = self._process_async_tasks(
+                futures, was_replayed, fault_tolerant, task_outputs_by_id
+            )
             futures.clear()
 
         return check_conditional_skip(
@@ -1926,6 +1939,7 @@ class Crew(FlowTrackable, BaseModel):
         for future_task, future, task_index in futures:
             try:
                 task_output = future.result()
+                task_output.task_id = str(future_task.id)
                 task_outputs.append(task_output)
                 if task_outputs_by_id is not None:
                     task_outputs_by_id[str(future_task.id)] = task_output
@@ -1997,6 +2011,7 @@ class Crew(FlowTrackable, BaseModel):
         )
 
         return TaskOutput(
+            task_id=str(task.id),
             name=task.name or task.description,
             description=task.description,
             expected_output=task.expected_output,
@@ -2033,6 +2048,7 @@ class Crew(FlowTrackable, BaseModel):
         )
 
         return TaskOutput(
+            task_id=str(task.id),
             name=task.name or task.description,
             description=task.description,
             expected_output=task.expected_output,
@@ -2086,20 +2102,24 @@ class Crew(FlowTrackable, BaseModel):
         skipped_ids: list[str] = []
         tasks_status: dict[str, TaskStatusSummary] = {}
 
-        for output in task_outputs:
-            task_id = ""
-            task_name = None
+        task_output_id_map: dict[str, Task] = {str(task.id): task for task in self.tasks}
 
-            for task in self.tasks:
-                if (task.name and task.name == output.name) or (
-                    task.description == output.description
-                ):
-                    task_id = str(task.id)
-                    task_name = task.name
-                    break
+        for output in task_outputs:
+            task_id = output.task_id
+            if not task_id:
+                for tid, task in task_output_id_map.items():
+                    if (task.name and task.name == output.name) or (
+                        task.description == output.description
+                    ):
+                        task_id = tid
+                        break
 
             if not task_id:
                 task_id = output.name or str(id(output))
+
+            task_name = None
+            if task_id in task_output_id_map:
+                task_name = task_output_id_map[task_id].name
 
             status_summary = TaskStatusSummary(
                 task_id=task_id,
