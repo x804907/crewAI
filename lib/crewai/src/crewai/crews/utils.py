@@ -11,6 +11,8 @@ from opentelemetry import baggage
 
 from crewai.agents.agent_builder.base_agent import BaseAgent
 from crewai.crews.crew_output import CrewOutput
+from crewai.events.event_bus import crewai_event_bus
+from crewai.events.types.task_events import TaskCompletedEvent, TaskStartedEvent
 from crewai.llms.base_llm import BaseLLM
 from crewai.rag.embeddings.types import EmbedderConfig
 from crewai.skills.loader import activate_skill, discover_skills
@@ -224,6 +226,15 @@ def check_conditional_skip(
         skipped_task_output = task.get_skipped_task_output()
 
         if not was_replayed:
+            context = crew._get_context(task, task_outputs) if hasattr(crew, '_get_context') else None
+            crewai_event_bus.emit(
+                task,
+                TaskStartedEvent(context=context, task=task),
+            )
+            crewai_event_bus.emit(
+                task,
+                TaskCompletedEvent(output=skipped_task_output, task=task, was_skipped=True),
+            )
             crew._store_execution_log(task, skipped_task_output, task_index)
         return skipped_task_output
     return None
