@@ -33,10 +33,21 @@ from crewai.agents.parser import (
     OutputParserError,
 )
 from crewai.core.providers.human_input import ExecutorContext, get_provider
+from crewai.agents.tool_deduplication import (
+    ToolCallCache,
+    ToolCallRecord,
+    ToolCallStatus,
+    ToolCallSkipReason,
+    ToolDeduplicationConfig,
+)
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.logging_events import (
     AgentLogsExecutionEvent,
     AgentLogsStartedEvent,
+)
+from crewai.events.types.tool_usage_events import (
+    DeduplicationSource,
+    ToolUsageSkippedEvent,
 )
 from crewai.hooks.llm_hooks import (
     get_after_llm_call_hooks,
@@ -858,6 +869,155 @@ class CrewAgentExecutor(BaseAgentExecutor):
                     original_tool = tool
                     break
 
+        deduplication_record: ToolCallRecord | None = None
+        call_hash = ""
+        is_deduplicated = False
+        deduplication_source: DeduplicationSource | None = None
+        max_retries = 3
+        retry_count = 0
+        should_skip = False
+        skip_reason: ToolCallSkipReason | None = None
+        call_record: ToolCallRecord | None = None
+
+        is_deduplication_enabled = False
+        tool_call_cache: ToolCallCache | None = None
+        if self.crew and hasattr(self.crew, "tool_deduplication"):
+            config = self.crew.tool_deduplication
+            if config and config.enabled:
+                is_deduplication_enabled = True
+                max_retries = config.max_retries
+                if hasattr(self.crew, "_tool_call_cache"):
+                    tool_call_cache = self.crew._tool_call_cache
+
+        if is_deduplication_enabled and tool_call_cache:
+            if args_dict:
+                call_hash = f"{sanitize_tool_name(func_name)}:{json.dumps(args_dict, sort_keys=True)}"
+            else:
+                call_hash = f"{sanitize_tool_name(func_name)}:"
+
+            deduplication_record = tool_call_cache.get_by_hash(call_hash)
+
+            if deduplication_record:
+                retry_count = deduplication_record.retry_count
+
+                if deduplication_record.status == ToolCallStatus.SUCCESS:
+                    config = self.crew.tool_deduplication
+                    if config is None or config.reuse_success_only:
+                        is_deduplicated = True
+                        deduplication_source = DeduplicationSource.DEDUPLICATION
+                elif deduplication_record.status == ToolCallStatus.FAILED:
+                    config = self.crew.tool_deduplication
+                    if config and not config.cache_failed_calls:
+                        if retry_count >= max_retries:
+                            should_skip = True
+                            skip_reason = ToolCallSkipReason.MAX_RETRIES_EXCEEDED
+                    else:
+                        if retry_count >= max_retries:
+                            should_skip = True
+                            skip_reason = ToolCallSkipReason.MAX_RETRIES_EXCEEDED
+
+            if should_skip and skip_reason and tool_call_cache:
+                agent_key = (
+                    getattr(self.agent, "key", "unknown") if self.agent else "unknown"
+                )
+                crewai_event_bus.emit(
+                    self,
+                    event=ToolUsageSkippedEvent(
+                        tool_name=func_name,
+                        tool_args=args_dict,
+                        from_agent=self.agent,
+                        from_task=self.task,
+                        agent_key=agent_key,
+                        skip_reason=skip_reason.value,
+                        retry_count=retry_count,
+                        max_retries=max_retries,
+                        call_hash=call_hash,
+                        original_record_id=(
+                            str(deduplication_record.call_id)
+                            if deduplication_record
+                            else None
+                        ),
+                        task_id=str(self.task.id) if self.task else None,
+                        task_name=(
+                            self.task.name or self.task.description if self.task else None
+                        ),
+                    ),
+                )
+
+                error_message = f"Max retries ({max_retries}) exceeded"
+                result = f"Error executing tool: {error_message}"
+                if self.task:
+                    self.task.increment_tools_errors()
+                if self.agent and self.agent.verbose:
+                    PRINTER.print(content=f"\n\n{error_message}\n", color="red")
+                return {
+                    "call_id": call_id,
+                    "func_name": func_name,
+                    "result": result,
+                    "from_cache": False,
+                    "original_tool": original_tool,
+                }
+
+            if is_deduplicated and deduplication_record and deduplication_record.result:
+                result = (
+                    str(deduplication_record.result)
+                    if not isinstance(deduplication_record.result, str)
+                    else deduplication_record.result
+                )
+                from_cache = True
+                agent_key = (
+                    getattr(self.agent, "key", "unknown") if self.agent else "unknown"
+                )
+                started_at = datetime.now()
+                crewai_event_bus.emit(
+                    self,
+                    event=ToolUsageStartedEvent(
+                        tool_name=func_name,
+                        tool_args=args_dict,
+                        from_agent=self.agent,
+                        from_task=self.task,
+                        agent_key=agent_key,
+                    ),
+                )
+
+                crewai_event_bus.emit(
+                    self,
+                    event=ToolUsageFinishedEvent(
+                        output=result,
+                        tool_name=func_name,
+                        tool_args=args_dict,
+                        from_agent=self.agent,
+                        from_task=self.task,
+                        agent_key=agent_key,
+                        started_at=started_at,
+                        finished_at=datetime.now(),
+                        from_cache=True,
+                        is_deduplicated=True,
+                        deduplication_source=(
+                            deduplication_source.value
+                            if deduplication_source
+                            else None
+                        ),
+                        call_hash=call_hash,
+                        retry_count=retry_count,
+                        max_retries=max_retries,
+                    ),
+                )
+
+                if self.agent and self.agent.verbose:
+                    PRINTER.print(
+                        content=f"\nTool '{func_name}' call deduplicated, using cached result.\n",
+                        color="blue",
+                    )
+
+                return {
+                    "call_id": call_id,
+                    "func_name": func_name,
+                    "result": result,
+                    "from_cache": True,
+                    "original_tool": original_tool,
+                }
+
         max_usage_reached = False
         if not should_execute and original_tool:
             max_usage_reached = True
@@ -884,6 +1044,18 @@ class CrewAgentExecutor(BaseAgentExecutor):
                     else cached_result
                 )
                 from_cache = True
+
+        if is_deduplication_enabled and tool_call_cache:
+            if deduplication_record:
+                call_record = deduplication_record
+                call_record.retry_count += 1
+                call_record.status = ToolCallStatus.RUNNING
+            else:
+                call_record = tool_call_cache.create_record(
+                    tool_name=sanitize_tool_name(func_name),
+                    arguments=args_dict,
+                    call_hash=call_hash,
+                )
 
         agent_key = getattr(self.agent, "key", "unknown") if self.agent else "unknown"
         started_at = datetime.now()
@@ -962,10 +1134,27 @@ class CrewAgentExecutor(BaseAgentExecutor):
                 result = (
                     str(raw_result) if not isinstance(raw_result, str) else raw_result
                 )
+
+                if is_deduplication_enabled and tool_call_cache and call_record:
+                    tool_call_cache.update_record_by_hash(
+                        call_hash=call_hash,
+                        status=ToolCallStatus.SUCCESS,
+                        result=result,
+                    )
+
             except Exception as e:
                 result = f"Error executing tool: {e}"
                 if self.task:
                     self.task.increment_tools_errors()
+
+                if is_deduplication_enabled and tool_call_cache and call_record:
+                    tool_call_cache.update_record_by_hash(
+                        call_hash=call_hash,
+                        status=ToolCallStatus.FAILED,
+                        error=str(e),
+                    )
+
+                will_retry = retry_count + 1 < max_retries
                 crewai_event_bus.emit(
                     self,
                     event=ToolUsageErrorEvent(
@@ -975,6 +1164,9 @@ class CrewAgentExecutor(BaseAgentExecutor):
                         from_task=self.task,
                         agent_key=agent_key,
                         error=e,
+                        retry_count=retry_count,
+                        max_retries=max_retries,
+                        will_retry=will_retry,
                     ),
                 )
                 error_event_emitted = True
@@ -1014,6 +1206,14 @@ class CrewAgentExecutor(BaseAgentExecutor):
                     agent_key=agent_key,
                     started_at=started_at,
                     finished_at=datetime.now(),
+                    from_cache=from_cache,
+                    is_deduplicated=is_deduplicated,
+                    deduplication_source=(
+                        deduplication_source.value if deduplication_source else None
+                    ),
+                    call_hash=call_hash,
+                    retry_count=retry_count,
+                    max_retries=max_retries,
                 ),
             )
 
