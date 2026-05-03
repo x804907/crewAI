@@ -73,10 +73,15 @@ from crewai.crews.utils import (
 )
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.event_listener import EventListener
+from crewai.events.listeners.tracing.structured_trace import TraceStore
+from crewai.events.listeners.tracing.structured_trace_listener import (
+    StructuredTraceListener,
+)
 from crewai.events.listeners.tracing.trace_listener import (
     TraceCollectionListener,
 )
 from crewai.events.listeners.tracing.utils import (
+    is_tracing_enabled_in_context,
     set_tracing_enabled,
     should_enable_tracing,
 )
@@ -560,6 +565,11 @@ class Crew(FlowTrackable, BaseModel):
         # Always setup trace listener - actual execution control is via contextvar
         trace_listener = TraceCollectionListener()
         trace_listener.setup_listeners(crewai_event_bus)
+
+        # Setup structured trace listener for local trace access
+        structured_trace_listener = StructuredTraceListener()
+        structured_trace_listener.setup_listeners(crewai_event_bus)
+
         event_listener.verbose = self.verbose
         event_listener.formatter.verbose = self.verbose
         self._logger = Logger(verbose=self.verbose)
@@ -1801,12 +1811,25 @@ class Crew(FlowTrackable, BaseModel):
         # Finalization is handled by trace listener (always initialized)
         # The batch manager checks contextvar to determine if tracing is enabled
 
+        trace_summary: dict[str, Any] | None = None
+        trace_id: str | None = None
+
+        # Only include trace summary if tracing is enabled in context
+        if is_tracing_enabled_in_context():
+            structured_trace_listener = StructuredTraceListener()
+            last_trace = structured_trace_listener.last_trace
+            if last_trace:
+                trace_summary = last_trace.get_summary()
+                trace_id = last_trace.trace_id
+
         return CrewOutput(
             raw=final_task_output.raw,
             pydantic=final_task_output.pydantic,
             json_dict=final_task_output.json_dict,
             tasks_output=task_outputs,
             token_usage=self.token_usage,
+            trace_summary=trace_summary,
+            trace_id=trace_id,
         )
 
     def _process_async_tasks(
