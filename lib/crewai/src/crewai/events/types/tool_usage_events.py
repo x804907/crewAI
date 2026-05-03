@@ -1,10 +1,24 @@
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 from pydantic import ConfigDict
 
 from crewai.events.base_events import BaseEvent
+
+
+class DeduplicationSource(str):
+    ORIGINAL_CACHE = "original_cache"
+    DEDUPLICATION = "deduplication"
+    REACT_LAST_USAGE = "react_last_usage"
+
+
+class ToolSkipReason(str):
+    MAX_RETRIES_EXCEEDED = "max_retries_exceeded"
+    USAGE_LIMIT_REACHED = "usage_limit_reached"
+    HOOK_BLOCKED = "hook_blocked"
+    ALREADY_EXECUTED = "already_executed"
+    DEDUPLICATED_SAME_CALL = "deduplicated_same_call"
 
 
 class ToolUsageEvent(BaseEvent):
@@ -66,6 +80,11 @@ class ToolUsageFinishedEvent(ToolUsageEvent):
     from_cache: bool = False
     output: Any
     type: Literal["tool_usage_finished"] = "tool_usage_finished"
+    is_deduplicated: bool = False
+    deduplication_source: Optional[str] = None
+    call_hash: Optional[str] = None
+    retry_count: int = 0
+    max_retries: Optional[int] = None
 
 
 class ToolUsageErrorEvent(ToolUsageEvent):
@@ -73,6 +92,20 @@ class ToolUsageErrorEvent(ToolUsageEvent):
 
     error: Any
     type: Literal["tool_usage_error"] = "tool_usage_error"
+    retry_count: int = 0
+    max_retries: Optional[int] = None
+    will_retry: bool = False
+
+
+class ToolUsageSkippedEvent(ToolUsageEvent):
+    """Event emitted when a tool execution is skipped"""
+
+    type: Literal["tool_usage_skipped"] = "tool_usage_skipped"
+    skip_reason: str
+    original_result: Optional[Any] = None
+    call_hash: Optional[str] = None
+    retry_count: int = 0
+    max_retries: Optional[int] = None
 
 
 class ToolValidateInputErrorEvent(ToolUsageEvent):

@@ -62,6 +62,10 @@ from crewai.agents.agent_builder.base_agent import (
     _validate_llm_ref,
 )
 from crewai.agents.cache.cache_handler import CacheHandler
+from crewai.agents.tool_deduplication import (
+    ToolCallCache,
+    ToolDeduplicationConfig,
+)
 from crewai.crews.crew_output import CrewOutput
 from crewai.crews.utils import (
     StreamingContext,
@@ -201,6 +205,7 @@ class Crew(FlowTrackable, BaseModel):
     _logger: Logger = PrivateAttr()
     _file_handler: FileHandler = PrivateAttr()
     _cache_handler: CacheHandler = PrivateAttr(default_factory=CacheHandler)
+    _tool_call_cache: ToolCallCache | None = PrivateAttr(default=None)
     _memory: Memory | MemoryScope | MemorySlice | None = PrivateAttr(default=None)
     _train: bool | None = PrivateAttr(default=False)
     _train_iteration: int | None = PrivateAttr()
@@ -215,6 +220,12 @@ class Crew(FlowTrackable, BaseModel):
 
     name: str | None = Field(default="crew")
     cache: bool = Field(default=True)
+    tool_deduplication: ToolDeduplicationConfig | dict[str, Any] | None = Field(
+        default=None,
+        description="Configuration for tool call deduplication and result reuse. "
+        "Set to ToolDeduplicationConfig(enabled=True) to enable. "
+        "Default is None (disabled).",
+    )
     tasks: list[Task] = Field(default_factory=list)
     agents: Annotated[
         list[BaseAgent],
@@ -551,6 +562,15 @@ class Crew(FlowTrackable, BaseModel):
         """set private attributes."""
         if not getattr(self, "_cache_handler", None):
             self._cache_handler = CacheHandler()
+
+        if self.tool_deduplication is None:
+            self.tool_deduplication = ToolDeduplicationConfig(enabled=False)
+        elif isinstance(self.tool_deduplication, dict):
+            self.tool_deduplication = ToolDeduplicationConfig(**self.tool_deduplication)
+
+        if self.tool_deduplication.enabled:
+            self._tool_call_cache = ToolCallCache(config=self.tool_deduplication)
+
         event_listener = EventListener()
 
         # Determine and set tracing state once for this execution

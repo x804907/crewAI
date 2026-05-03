@@ -7,16 +7,25 @@ import json
 from json import JSONDecodeError
 from textwrap import dedent
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import json5
 from json_repair import repair_json  # type: ignore[import-untyped]
 
+from crewai.agents.tool_deduplication import (
+    ToolCallCache,
+    ToolCallRecord,
+    ToolCallStatus,
+    ToolCallSkipReason,
+    ToolDeduplicationConfig,
+)
 from crewai.events.event_bus import crewai_event_bus
 from crewai.events.types.tool_usage_events import (
+    DeduplicationSource,
     ToolSelectionErrorEvent,
     ToolUsageErrorEvent,
     ToolUsageFinishedEvent,
+    ToolUsageSkippedEvent,
     ToolUsageStartedEvent,
     ToolValidateInputErrorEvent,
 )
@@ -36,6 +45,7 @@ from crewai.utilities.string_utils import sanitize_tool_name
 if TYPE_CHECKING:
     from crewai.agents.agent_builder.base_agent import BaseAgent
     from crewai.agents.tools_handler import ToolsHandler
+    from crewai.crew import Crew
     from crewai.lite_agent import LiteAgent
     from crewai.llm import LLM
     from crewai.task import Task
@@ -114,6 +124,83 @@ class ToolUsage:
         ):
             self._max_parsing_attempts = 2
             self._remember_format_after_usages = 4
+
+    def _get_crew(self) -> Crew | None:
+        if self.agent and hasattr(self.agent, "crew"):
+            crew = self.agent.crew
+            from crewai.crew import Crew
+
+            if isinstance(crew, Crew):
+                return crew
+        return None
+
+    def _get_tool_call_cache(self) -> ToolCallCache | None:
+        crew = self._get_crew()
+        if crew and hasattr(crew, "_tool_call_cache"):
+            return crew._tool_call_cache
+        return None
+
+    def _get_deduplication_config(self) -> ToolDeduplicationConfig | None:
+        crew = self._get_crew()
+        if crew and hasattr(crew, "tool_deduplication"):
+            return crew.tool_deduplication
+        return None
+
+    def _is_deduplication_enabled(self) -> bool:
+        config = self._get_deduplication_config()
+        return config is not None and config.enabled
+
+    def _get_call_hash(
+        self, tool_name: str, arguments: dict[str, Any] | str | None
+    ) -> str:
+        if isinstance(arguments, dict):
+            args_str = json.dumps(arguments, sort_keys=True)
+        elif arguments is not None:
+            args_str = str(arguments)
+        else:
+            args_str = ""
+        return f"{sanitize_tool_name(tool_name)}:{args_str}"
+
+    def _check_deduplication_cache(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | str | None,
+    ) -> tuple[ToolCallRecord | None, str]:
+        cache = self._get_tool_call_cache()
+        if not cache:
+            return None, ""
+
+        call_hash = self._get_call_hash(tool_name, arguments)
+        record = cache.get_by_hash(call_hash)
+        return record, call_hash
+
+    def _emit_skipped_event(
+        self,
+        tool: CrewStructuredTool,
+        calling: ToolCalling | InstructorToolCalling,
+        reason: ToolCallSkipReason,
+        retry_count: int = 0,
+        max_retries: int = 0,
+        call_hash: str = "",
+        original_record: ToolCallRecord | None = None,
+    ) -> None:
+        event_data = self._prepare_event_data(tool, calling)
+        event_data.update(
+            {
+                "task_id": str(self.task.id) if self.task else None,
+                "task_name": self.task.name or self.task.description
+                if self.task
+                else None,
+                "skip_reason": reason.value,
+                "retry_count": retry_count,
+                "max_retries": max_retries,
+                "call_hash": call_hash,
+                "original_record_id": (
+                    str(original_record.call_id) if original_record else None
+                ),
+            }
+        )
+        crewai_event_bus.emit(self, ToolUsageSkippedEvent(**event_data))
 
     def parse_tool_calling(
         self, tool_string: str
@@ -242,8 +329,125 @@ class ToolUsage:
                 if self.task:
                     self.task.increment_tools_errors()
 
+        deduplication_record: ToolCallRecord | None = None
+        call_hash = ""
+        is_deduplicated = False
+        deduplication_source: DeduplicationSource | None = None
+        max_retries = 3
+        retry_count = 0
+        should_skip = False
+        skip_reason: ToolCallSkipReason | None = None
+
+        if self._is_deduplication_enabled():
+            config = self._get_deduplication_config()
+            if config:
+                max_retries = config.max_retries
+
+            deduplication_record, call_hash = self._check_deduplication_cache(
+                tool_name=calling.tool_name,
+                arguments=calling.arguments,
+            )
+
+            if deduplication_record:
+                retry_count = deduplication_record.retry_count
+
+                if deduplication_record.status == ToolCallStatus.SUCCESS:
+                    if config is None or config.reuse_success_only:
+                        is_deduplicated = True
+                        deduplication_source = DeduplicationSource.DEDUPLICATION
+                elif deduplication_record.status == ToolCallStatus.FAILED:
+                    if config and not config.cache_failed_calls:
+                        if retry_count >= max_retries:
+                            should_skip = True
+                            skip_reason = ToolCallSkipReason.MAX_RETRIES_EXCEEDED
+                    else:
+                        if retry_count >= max_retries:
+                            should_skip = True
+                            skip_reason = ToolCallSkipReason.MAX_RETRIES_EXCEEDED
+
+            if should_skip and skip_reason:
+                self._emit_skipped_event(
+                    tool=tool,
+                    calling=calling,
+                    reason=skip_reason,
+                    retry_count=retry_count,
+                    max_retries=max_retries,
+                    call_hash=call_hash,
+                    original_record=deduplication_record,
+                )
+                error_message = I18N_DEFAULT.errors("tool_usage_exception").format(
+                    error=f"Max retries ({max_retries}) exceeded",
+                    tool=sanitize_tool_name(tool.name),
+                    tool_inputs=tool.description,
+                )
+                return ToolUsageError(
+                    f"\n{error_message}.\nMoving on then. {I18N_DEFAULT.slice('format').format(tool_names=self.tools_names)}"
+                ).message
+
+            if is_deduplicated and deduplication_record:
+                from_cache = True
+                cache_result = deduplication_record.result
+                if cache_result is not None:
+                    if self.agent and self.agent.verbose:
+                        PRINTER.print(
+                            content=f"\nTool '{sanitize_tool_name(tool.name)}' call deduplicated, using cached result.\n",
+                            color="blue",
+                        )
+
+                    if self.agent:
+                        event_data = self._prepare_event_data(tool, calling)
+                        event_data.update(
+                            {
+                                "started_at": datetime.datetime.fromtimestamp(
+                                    time.time()
+                                ),
+                                "finished_at": datetime.datetime.fromtimestamp(
+                                    time.time()
+                                ),
+                                "from_cache": True,
+                                "is_deduplicated": True,
+                                "deduplication_source": deduplication_source.value
+                                if deduplication_source
+                                else None,
+                                "call_hash": call_hash,
+                                "retry_count": retry_count,
+                                "max_retries": max_retries,
+                                "output": cache_result,
+                            }
+                        )
+                        if self.task:
+                            event_data["task_id"] = str(self.task.id)
+                            event_data["task_name"] = (
+                                self.task.name or self.task.description
+                            )
+                        crewai_event_bus.emit(
+                            self, ToolUsageFinishedEvent(**event_data)
+                        )
+
+                    return self._format_result(result=cache_result)
+
         started_at = time.time()
         started_event_emitted = False
+        call_record: ToolCallRecord | None = None
+
+        if self._is_deduplication_enabled():
+            cache = self._get_tool_call_cache()
+            if cache:
+                if not call_hash:
+                    call_hash = self._get_call_hash(
+                        calling.tool_name, calling.arguments
+                    )
+
+                if deduplication_record:
+                    call_record = deduplication_record
+                    call_record.retry_count += 1
+                    call_record.status = ToolCallStatus.RUNNING
+                else:
+                    call_record = cache.create_record(
+                        tool_name=sanitize_tool_name(calling.tool_name),
+                        arguments=calling.arguments,
+                        call_hash=call_hash,
+                    )
 
         if self.agent:
             event_data = {
@@ -361,6 +565,16 @@ class ToolUsage:
                         tool_name=sanitize_tool_name(tool.name),
                         attempts=self._run_attempts,
                     )
+
+                    if call_record:
+                        cache = self._get_tool_call_cache()
+                        if cache:
+                            cache.update_record_by_hash(
+                                call_hash=call_hash,
+                                status=ToolCallStatus.SUCCESS,
+                                result=result,
+                            )
+
                     result = self._format_result(result=result)
                     data = {
                         "result": result,
@@ -409,7 +623,28 @@ class ToolUsage:
                             )
 
                 except Exception as e:
-                    self.on_tool_error(tool=tool, tool_calling=calling, e=e)
+                    current_retry_count = (
+                        call_record.retry_count if call_record else self._run_attempts
+                    )
+                    will_retry = self._run_attempts < self._max_parsing_attempts
+                    self.on_tool_error(
+                        tool=tool,
+                        tool_calling=calling,
+                        e=e,
+                        retry_count=current_retry_count,
+                        max_retries=max_retries,
+                        will_retry=will_retry,
+                    )
+
+                    if call_record:
+                        cache = self._get_tool_call_cache()
+                        if cache:
+                            cache.update_record_by_hash(
+                                call_hash=call_hash,
+                                status=ToolCallStatus.FAILED,
+                                error=str(e),
+                            )
+
                     error_event_emitted = True
                     self._run_attempts += 1
                     if self._run_attempts > self._max_parsing_attempts:
@@ -443,6 +678,11 @@ class ToolUsage:
                     from_cache=from_cache,
                     started_at=started_at,
                     result=result,
+                    is_deduplicated=is_deduplicated,
+                    deduplication_source=deduplication_source,
+                    call_hash=call_hash,
+                    retry_count=retry_count,
+                    max_retries=max_retries,
                 )
 
         # Handle retry after finally block ensures finished event was emitted
@@ -474,8 +714,125 @@ class ToolUsage:
                 if self.task:
                     self.task.increment_tools_errors()
 
+        deduplication_record: ToolCallRecord | None = None
+        call_hash = ""
+        is_deduplicated = False
+        deduplication_source: DeduplicationSource | None = None
+        max_retries = 3
+        retry_count = 0
+        should_skip = False
+        skip_reason: ToolCallSkipReason | None = None
+
+        if self._is_deduplication_enabled():
+            config = self._get_deduplication_config()
+            if config:
+                max_retries = config.max_retries
+
+            deduplication_record, call_hash = self._check_deduplication_cache(
+                tool_name=calling.tool_name,
+                arguments=calling.arguments,
+            )
+
+            if deduplication_record:
+                retry_count = deduplication_record.retry_count
+
+                if deduplication_record.status == ToolCallStatus.SUCCESS:
+                    if config is None or config.reuse_success_only:
+                        is_deduplicated = True
+                        deduplication_source = DeduplicationSource.DEDUPLICATION
+                elif deduplication_record.status == ToolCallStatus.FAILED:
+                    if config and not config.cache_failed_calls:
+                        if retry_count >= max_retries:
+                            should_skip = True
+                            skip_reason = ToolCallSkipReason.MAX_RETRIES_EXCEEDED
+                    else:
+                        if retry_count >= max_retries:
+                            should_skip = True
+                            skip_reason = ToolCallSkipReason.MAX_RETRIES_EXCEEDED
+
+            if should_skip and skip_reason:
+                self._emit_skipped_event(
+                    tool=tool,
+                    calling=calling,
+                    reason=skip_reason,
+                    retry_count=retry_count,
+                    max_retries=max_retries,
+                    call_hash=call_hash,
+                    original_record=deduplication_record,
+                )
+                error_message = I18N_DEFAULT.errors("tool_usage_exception").format(
+                    error=f"Max retries ({max_retries}) exceeded",
+                    tool=sanitize_tool_name(tool.name),
+                    tool_inputs=tool.description,
+                )
+                return ToolUsageError(
+                    f"\n{error_message}.\nMoving on then. {I18N_DEFAULT.slice('format').format(tool_names=self.tools_names)}"
+                ).message
+
+            if is_deduplicated and deduplication_record:
+                from_cache = True
+                cache_result = deduplication_record.result
+                if cache_result is not None:
+                    if self.agent and self.agent.verbose:
+                        PRINTER.print(
+                            content=f"\nTool '{sanitize_tool_name(tool.name)}' call deduplicated, using cached result.\n",
+                            color="blue",
+                        )
+
+                    if self.agent:
+                        event_data = self._prepare_event_data(tool, calling)
+                        event_data.update(
+                            {
+                                "started_at": datetime.datetime.fromtimestamp(
+                                    time.time()
+                                ),
+                                "finished_at": datetime.datetime.fromtimestamp(
+                                    time.time()
+                                ),
+                                "from_cache": True,
+                                "is_deduplicated": True,
+                                "deduplication_source": deduplication_source.value
+                                if deduplication_source
+                                else None,
+                                "call_hash": call_hash,
+                                "retry_count": retry_count,
+                                "max_retries": max_retries,
+                                "output": cache_result,
+                            }
+                        )
+                        if self.task:
+                            event_data["task_id"] = str(self.task.id)
+                            event_data["task_name"] = (
+                                self.task.name or self.task.description
+                            )
+                        crewai_event_bus.emit(
+                            self, ToolUsageFinishedEvent(**event_data)
+                        )
+
+                    return self._format_result(result=cache_result)
+
         started_at = time.time()
         started_event_emitted = False
+        call_record: ToolCallRecord | None = None
+
+        if self._is_deduplication_enabled():
+            cache = self._get_tool_call_cache()
+            if cache:
+                if not call_hash:
+                    call_hash = self._get_call_hash(
+                        calling.tool_name, calling.arguments
+                    )
+
+                if deduplication_record:
+                    call_record = deduplication_record
+                    call_record.retry_count += 1
+                    call_record.status = ToolCallStatus.RUNNING
+                else:
+                    call_record = cache.create_record(
+                        tool_name=sanitize_tool_name(calling.tool_name),
+                        arguments=calling.arguments,
+                        call_hash=call_hash,
+                    )
 
         if self.agent:
             event_data = {
@@ -594,6 +951,16 @@ class ToolUsage:
                         tool_name=sanitize_tool_name(tool.name),
                         attempts=self._run_attempts,
                     )
+
+                    if call_record:
+                        cache = self._get_tool_call_cache()
+                        if cache:
+                            cache.update_record_by_hash(
+                                call_hash=call_hash,
+                                status=ToolCallStatus.SUCCESS,
+                                result=result,
+                            )
+
                     result = self._format_result(result=result)
                     data = {
                         "result": result,
@@ -642,7 +1009,28 @@ class ToolUsage:
                             )
 
                 except Exception as e:
-                    self.on_tool_error(tool=tool, tool_calling=calling, e=e)
+                    current_retry_count = (
+                        call_record.retry_count if call_record else self._run_attempts
+                    )
+                    will_retry = self._run_attempts < self._max_parsing_attempts
+                    self.on_tool_error(
+                        tool=tool,
+                        tool_calling=calling,
+                        e=e,
+                        retry_count=current_retry_count,
+                        max_retries=max_retries,
+                        will_retry=will_retry,
+                    )
+
+                    if call_record:
+                        cache = self._get_tool_call_cache()
+                        if cache:
+                            cache.update_record_by_hash(
+                                call_hash=call_hash,
+                                status=ToolCallStatus.FAILED,
+                                error=str(e),
+                            )
+
                     error_event_emitted = True
                     self._run_attempts += 1
                     if self._run_attempts > self._max_parsing_attempts:
@@ -676,6 +1064,11 @@ class ToolUsage:
                     from_cache=from_cache,
                     started_at=started_at,
                     result=result,
+                    is_deduplicated=is_deduplicated,
+                    deduplication_source=deduplication_source,
+                    call_hash=call_hash,
+                    retry_count=retry_count,
+                    max_retries=max_retries,
                 )
 
         # Handle retry after finally block ensures finished event was emitted
@@ -937,6 +1330,9 @@ class ToolUsage:
         tool: Any,
         tool_calling: ToolCalling | InstructorToolCalling,
         e: Exception,
+        retry_count: int = 0,
+        max_retries: int = 3,
+        will_retry: bool = False,
     ) -> None:
         event_data = self._prepare_event_data(tool, tool_calling)
         event_data.update(
@@ -945,6 +1341,9 @@ class ToolUsage:
                 "task_name": self.task.name or self.task.description
                 if self.task
                 else None,
+                "retry_count": retry_count,
+                "max_retries": max_retries,
+                "will_retry": will_retry,
             }
         )
         crewai_event_bus.emit(
@@ -964,6 +1363,11 @@ class ToolUsage:
         from_cache: bool,
         started_at: float,
         result: Any,
+        is_deduplicated: bool = False,
+        deduplication_source: DeduplicationSource | None = None,
+        call_hash: str = "",
+        retry_count: int = 0,
+        max_retries: int = 3,
     ) -> None:
         finished_at = time.time()
         event_data = self._prepare_event_data(tool, tool_calling)
@@ -973,6 +1377,13 @@ class ToolUsage:
                 "finished_at": datetime.datetime.fromtimestamp(finished_at),
                 "from_cache": from_cache,
                 "output": result,
+                "is_deduplicated": is_deduplicated,
+                "deduplication_source": deduplication_source.value
+                if deduplication_source
+                else None,
+                "call_hash": call_hash,
+                "retry_count": retry_count,
+                "max_retries": max_retries,
             }
         )
         if self.task:
