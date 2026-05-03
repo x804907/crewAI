@@ -6,7 +6,7 @@ from typing import Any
 from pydantic import Field
 
 from crewai.task import Task
-from crewai.tasks.output_format import OutputFormat
+from crewai.tasks.output_format import OutputFormat, TaskStatus
 from crewai.tasks.task_output import TaskOutput
 from crewai.types.callback import SerializableCallable
 
@@ -68,4 +68,5 @@ class ConditionalTask(Task):
             raw="",
             agent=self.agent.role if self.agent else "",
             output_format=OutputFormat.RAW,
+            status=TaskStatus.SKIPPED,
         )
