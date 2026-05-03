@@ -471,10 +471,14 @@ class ContextCompressor:
         is_compressed = False
         confidence = ConfidenceLevel.HIGH
 
-        if task_tools_errors is not None and task_tools_errors > 0:
+        tools_errors_count = task_output.tools_errors
+        if tools_errors_count == 0 and task_tools_errors is not None:
+            tools_errors_count = task_tools_errors
+
+        if tools_errors_count > 0:
             confidence = ConfidenceLevel.LOW
             display_content = (
-                f"[TASK HAD {task_tools_errors} TOOL ERROR(S) - OUTPUT MAY BE UNRELIABLE]\n"
+                f"[TASK HAD {tools_errors_count} TOOL ERROR(S) - OUTPUT MAY BE UNRELIABLE]\n"
                 + raw_content
             )
 
@@ -482,16 +486,18 @@ class ContextCompressor:
             display_content = self._compress_content(display_content)
             is_compressed = True
 
+        task_id_str = str(task_output.task_id) if task_output.task_id else None
         provenance = Provenance(
             source_type="task",
             source_name=task_output.name or task_output.description[:50],
             agent_role=task_output.agent,
             metadata={
+                "task_id": task_id_str,
                 "task_description": task_output.description[:200] if task_output.description else "",
                 "output_format": task_output.output_format.value if task_output.output_format else "unknown",
                 "has_json": task_output.json_dict is not None,
                 "has_pydantic": task_output.pydantic is not None,
-                "tools_errors": task_tools_errors if task_tools_errors is not None else "unknown",
+                "tools_errors": tools_errors_count,
             },
         )
 
@@ -583,21 +589,14 @@ class ContextCompressor:
 
         self.reset()
 
-        task_tools_errors_map: dict[str, int] = {}
         if tasks and not isinstance(tasks, _NotSpecified):
             for task in tasks:
-                task_key = task.name or task.description
-                if hasattr(task, "tools_errors"):
-                    task_tools_errors_map[task_key] = task.tools_errors
                 self.process_task(task, task_stage="context_task")
 
         for task_output in task_outputs:
-            task_key = task_output.name or task_output.description
-            tools_errors = task_tools_errors_map.get(task_key)
             self.process_task_output(
                 task_output,
                 task_stage="context_output",
-                task_tools_errors=tools_errors,
             )
 
         if messages:
