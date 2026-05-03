@@ -696,6 +696,8 @@ class Task(BaseModel):
                 agent=agent.role,
                 output_format=self._get_output_format(),
                 messages=agent.last_messages,  # type: ignore[attr-defined]
+                task_id=self.id,
+                tools_errors=self.tools_errors,
             )
 
             if self._guardrails:
@@ -818,6 +820,8 @@ class Task(BaseModel):
                 agent=agent.role,
                 output_format=self._get_output_format(),
                 messages=agent.last_messages,  # type: ignore[attr-defined]
+                task_id=self.id,
+                tools_errors=self.tools_errors,
             )
 
             if self._guardrails:
@@ -1323,6 +1327,8 @@ Follow these guidelines:
                 agent=agent.role,
                 output_format=self._get_output_format(),
                 messages=agent.last_messages,  # type: ignore[attr-defined]
+                task_id=self.id,
+                tools_errors=self.tools_errors,
             )
 
         return task_output
@@ -1433,6 +1439,8 @@ Follow these guidelines:
                 agent=agent.role,
                 output_format=self._get_output_format(),
                 messages=agent.last_messages,  # type: ignore[attr-defined]
+                task_id=self.id,
+                tools_errors=self.tools_errors,
             )
 
         return task_output

@@ -124,6 +124,7 @@ from crewai.utilities.evaluators.crew_evaluator_handler import CrewEvaluator
 from crewai.utilities.evaluators.task_evaluator import TaskEvaluator
 from crewai.utilities.file_handler import FileHandler
 from crewai.utilities.file_store import clear_files, get_all_files
+from crewai.utilities.context_compressor import ContextCompressionConfig
 from crewai.utilities.formatter import (
     aggregate_raw_outputs_from_task_outputs,
     aggregate_raw_outputs_from_tasks,
@@ -360,6 +361,16 @@ class Crew(FlowTrackable, BaseModel):
     tracing: bool | None = Field(
         default=None,
         description="Whether to enable tracing for the crew. True=always enable, False=always disable, None=check environment/user settings.",
+    )
+
+    context_compression: ContextCompressionConfig | None = Field(
+        default=None,
+        description=(
+            "Configuration for context compression between tasks. "
+            "If None, no compression is applied (legacy behavior). "
+            "Set to ContextCompressionConfig(enabled=True) to enable "
+            "deduplication, long output compression, and failed result marking."
+        ),
     )
 
     execution_context: ExecutionContext | None = Field(default=None)
@@ -1752,16 +1763,22 @@ class Crew(FlowTrackable, BaseModel):
                 )
         return tools
 
-    @staticmethod
-    def _get_context(task: Task, task_outputs: list[TaskOutput]) -> str:
+    def _get_context(self, task: Task, task_outputs: list[TaskOutput]) -> str:
         if not task.context:
             return ""
 
-        return (
-            aggregate_raw_outputs_from_task_outputs(task_outputs)
-            if task.context is NOT_SPECIFIED
-            else aggregate_raw_outputs_from_tasks(task.context)
-        )
+        compression_config = self.context_compression
+
+        if task.context is NOT_SPECIFIED:
+            return aggregate_raw_outputs_from_task_outputs(
+                task_outputs,
+                compression_config=compression_config,
+                tasks=self.tasks,
+            )
+        else:
+            return aggregate_raw_outputs_from_tasks(
+                task.context, compression_config=compression_config
+            )
 
     def _process_task_result(self, task: Task, output: TaskOutput) -> None:
         role = task.agent.role if task.agent is not None else "None"

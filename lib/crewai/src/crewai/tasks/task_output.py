@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -24,6 +25,8 @@ class TaskOutput(BaseModel):
         json_dict: JSON dictionary output of the task
         agent: Agent that executed the task
         output_format: Output format of the task (JSON, PYDANTIC, or RAW)
+        task_id: Stable UUID of the Task that produced this output
+        tools_errors: Number of tool execution errors during this task
     """
 
     description: str = Field(description="Description of the task")
@@ -45,6 +48,14 @@ class TaskOutput(BaseModel):
     )
     messages: list[LLMMessage] = Field(
         description="Messages of the task", default_factory=list
+    )
+    task_id: UUID | None = Field(
+        description="Stable UUID of the Task that produced this output",
+        default=None
+    )
+    tools_errors: int = Field(
+        description="Number of tool execution errors during this task",
+        default=0
     )
 
     @model_validator(mode="after")
