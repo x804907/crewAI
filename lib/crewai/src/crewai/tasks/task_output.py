@@ -7,8 +7,34 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from crewai.tasks.output_format import OutputFormat
+from crewai.tasks.output_format import FailureStage, OutputFormat, TaskStatus
 from crewai.utilities.types import LLMMessage
+
+
+class FailureInfo(BaseModel):
+    """Information about a task failure.
+
+    Attributes:
+        error: The error message
+        error_type: The type/class of the error
+        failure_stage: The stage where the failure occurred
+        partial_output: Partial output if available before failure
+        skipped_dependencies: List of task IDs that this task depends on that failed (if skipped due to dependency failure)
+    """
+
+    error: str = Field(description="The error message")
+    error_type: str = Field(description="The type/class of the error", default="")
+    failure_stage: FailureStage = Field(
+        description="The stage where the failure occurred",
+        default=FailureStage.UNKNOWN,
+    )
+    partial_output: str | None = Field(
+        description="Partial output if available before failure", default=None
+    )
+    skipped_dependencies: list[str] | None = Field(
+        description="List of task IDs that this task depends on that failed (if skipped due to dependency failure)",
+        default=None,
+    )
 
 
 class TaskOutput(BaseModel):
@@ -24,6 +50,8 @@ class TaskOutput(BaseModel):
         json_dict: JSON dictionary output of the task
         agent: Agent that executed the task
         output_format: Output format of the task (JSON, PYDANTIC, or RAW)
+        status: Execution status of the task
+        failure_info: Information about failure if task failed or was skipped
     """
 
     description: str = Field(description="Description of the task")
@@ -45,6 +73,13 @@ class TaskOutput(BaseModel):
     )
     messages: list[LLMMessage] = Field(
         description="Messages of the task", default_factory=list
+    )
+    status: TaskStatus = Field(
+        description="Execution status of the task", default=TaskStatus.SUCCESS
+    )
+    failure_info: FailureInfo | None = Field(
+        description="Information about failure if task failed or was skipped",
+        default=None,
     )
 
     @model_validator(mode="after")
