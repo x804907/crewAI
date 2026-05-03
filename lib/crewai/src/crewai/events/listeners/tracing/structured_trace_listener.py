@@ -181,7 +181,7 @@ class StructuredTraceListener(BaseEventListener):
             output_raw = getattr(output, "raw", "") if output else ""
             output_format = str(getattr(output, "output_format", "RAW")) if output else None
 
-            was_skipped = getattr(task_trace, "was_skipped", False)
+            was_skipped = getattr(event, "was_skipped", False)
 
             task_trace.finish(
                 output_raw=output_raw,
@@ -273,6 +273,8 @@ class StructuredTraceListener(BaseEventListener):
                 except (ValueError, json.JSONDecodeError):
                     tool_args = {}
 
+            run_attempts = getattr(event, "run_attempts", 1)
+
             tool_trace = ToolTrace(
                 tool_name=getattr(event, "tool_name", ""),
                 tool_args=tool_args if isinstance(tool_args, dict) else {},
@@ -280,6 +282,8 @@ class StructuredTraceListener(BaseEventListener):
                 task_id=getattr(event, "task_id", None),
                 parent_event_id=getattr(event, "parent_event_id", None),
             )
+
+            tool_trace.retry_count = run_attempts - 1
 
             if self._current_agent_trace:
                 tool_trace.agent_role = self._current_agent_trace.agent_role

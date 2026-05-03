@@ -39,6 +39,7 @@ class TaskCompletedEvent(BaseEvent):
     output: TaskOutput
     type: Literal["task_completed"] = "task_completed"
     task: Any | None = None
+    was_skipped: bool = False
 
     def __init__(self, **data: Any) -> None:
         super().__init__(**data)
