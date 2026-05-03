@@ -61,7 +61,10 @@ class ConditionalTask(Task):
             Empty TaskOutput with RAW format indicating the task was skipped.
         """
         return TaskOutput(
+            task_id=str(self.id),
+            name=self.name,
             description=self.description,
+            expected_output=self.expected_output,
             raw="",
             agent=self.agent.role if self.agent else "",
             output_format=OutputFormat.RAW,
