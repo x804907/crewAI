@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,14 @@ class CrewOutput(BaseModel):
     )
     token_usage: UsageMetrics = Field(
         description="Processed token summary", default_factory=UsageMetrics
+    )
+    trace_summary: Optional[dict[str, Any]] = Field(
+        description="Structured trace summary of the execution (only if tracing enabled)",
+        default=None,
+    )
+    trace_id: Optional[str] = Field(
+        description="Unique identifier for the execution trace",
+        default=None,
     )
 
     @property
