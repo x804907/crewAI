@@ -11,6 +11,7 @@ import asyncio
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
+from datetime import datetime
 import inspect
 import logging
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
@@ -34,6 +35,7 @@ from crewai.agents.parser import (
 )
 from crewai.core.providers.human_input import ExecutorContext, get_provider
 from crewai.agents.tool_deduplication import (
+    generate_call_hash,
     ToolCallCache,
     ToolCallRecord,
     ToolCallStatus,
@@ -47,7 +49,10 @@ from crewai.events.types.logging_events import (
 )
 from crewai.events.types.tool_usage_events import (
     DeduplicationSource,
+    ToolUsageErrorEvent,
+    ToolUsageFinishedEvent,
     ToolUsageSkippedEvent,
+    ToolUsageStartedEvent,
 )
 from crewai.hooks.llm_hooks import (
     get_after_llm_call_hooks,
@@ -848,15 +853,6 @@ class CrewAgentExecutor(BaseAgentExecutor):
         original_tool: Any | None = None,
         should_execute: bool = True,
     ) -> dict[str, Any]:
-        from datetime import datetime
-        import json
-
-        from crewai.events.types.tool_usage_events import (
-            ToolUsageErrorEvent,
-            ToolUsageFinishedEvent,
-            ToolUsageStartedEvent,
-        )
-
         args_dict, parse_error = parse_tool_call_args(
             func_args, func_name, call_id, original_tool
         )
@@ -890,10 +886,7 @@ class CrewAgentExecutor(BaseAgentExecutor):
                     tool_call_cache = self.crew._tool_call_cache
 
         if is_deduplication_enabled and tool_call_cache:
-            if args_dict:
-                call_hash = f"{sanitize_tool_name(func_name)}:{json.dumps(args_dict, sort_keys=True)}"
-            else:
-                call_hash = f"{sanitize_tool_name(func_name)}:"
+            call_hash = generate_call_hash(func_name, args_dict)
 
             deduplication_record = tool_call_cache.get_by_hash(call_hash)
 
